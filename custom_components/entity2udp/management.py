@@ -5,6 +5,7 @@ import asyncio
 import math
 import re
 from pathlib import Path
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.components import frontend, websocket_api
@@ -13,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .activity import LIMIT, recent_activity
-from .codec import validate_rule
+from .codec import encode_value, resolve_translations, validate_rule
 from .const import DOMAIN, CONF_ENTITIES, CONF_INVALID_VALUE, CONF_MIN_INTERVAL, CONF_PERIODIC_RESEND, CONF_STARTUP_RESYNC
 
 PANEL_PATH = 'entity2udp'
@@ -26,6 +27,9 @@ class ManagementPanel:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.store = Store(hass, 1, PANEL_SETTINGS)
+        self.table_store = Store(hass, 1, f'{DOMAIN}.translation_tables')
+        self.tables = {}
+        self.deleting_tables = set()
         self.lock = asyncio.Lock()
         self.show_in_sidebar = True
 
@@ -33,6 +37,7 @@ class ManagementPanel:
         stored = await self.store.async_load()
         if isinstance(stored, dict):
             self.show_in_sidebar = stored.get('show_in_sidebar') is not False
+        self.tables = await self.table_store.async_load() or {}
         self._register()
 
     async def async_set_sidebar(self, visible: bool) -> None:
@@ -60,7 +65,7 @@ class ManagementPanel:
                     'embed_iframe': False,
                     'trust_external': False,
                     'handle_safe_area': False,
-                    'module_url': '/entity2udp_static/entity2udp-panel.js?v=1.0.1',
+                    'module_url': '/entity2udp_static/entity2udp-panel.js?v=1.2.6',
                 },
             },
         )
@@ -78,6 +83,120 @@ def _entry(hass, entry_id):
     if entry is None or entry.domain != DOMAIN:
         raise ValueError('Unknown Entity2UDP destination')
     return entry
+
+
+def validate_table_links(panel, rules, existing):
+    """Prevent new dangling links, preserving previously saved fallback rules."""
+    for entity_id, rule in rules.items():
+        previous = existing.get(entity_id, {})
+        for key in ('translation_table', 'analog_table'):
+            table_id = rule.get(key)
+            if table_id is not None and (table_id in panel.deleting_tables
+                    or (table_id not in panel.tables and previous.get(key) != table_id)):
+                raise ValueError('A selected translation table is no longer available')
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): 'entity2udp/delete_translation_table',
+    vol.Required('table_id'): str,
+    vol.Required('previous'): dict,
+})
+@websocket_api.async_response
+async def ws_delete_translation_table(hass, connection, msg):
+    if not _admin(connection, msg):
+        return
+    panel = hass.data[PANEL_SETTINGS]
+    table_id = msg['table_id']
+    async with panel.lock:
+        if panel.tables.get(table_id) != msg['previous']:
+            connection.send_error(msg['id'], 'stale_table', 'This table changed elsewhere. Refresh and try again.')
+            return
+        if any(
+            table_id in (rule.get('translation_table'), rule.get('analog_table'))
+            for entry in hass.config_entries.async_entries(DOMAIN)
+            for rule in entry.options.get(CONF_ENTITIES, {}).values()
+        ):
+            connection.send_error(msg['id'], 'table_in_use', 'Remove the table from all rules before deleting it.')
+            return
+        tables = dict(panel.tables)
+        del tables[table_id]
+        panel.deleting_tables.add(table_id)
+        try:
+            await panel.table_store.async_save(tables)
+            panel.tables = tables
+        finally:
+            panel.deleting_tables.discard(table_id)
+    connection.send_result(msg['id'], tables)
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): 'entity2udp/translation_tables',
+    vol.Optional('name'): str,
+    vol.Optional('translations'): dict,
+    vol.Optional('analog_ranges'): list,
+    vol.Optional('table_id'): str,
+    vol.Optional('previous'): dict,
+    vol.Optional('return_id'): bool,
+})
+@websocket_api.async_response
+async def ws_translation_tables(hass, connection, msg):
+    if not _admin(connection, msg):
+        return
+    panel = hass.data[PANEL_SETTINGS]
+    if 'name' in msg:
+        try:
+            name = msg['name'].strip()
+            if not name or len(name) > 100:
+                raise ValueError('Enter a table name of up to 100 characters')
+            field = 'analog_ranges' if 'analog_ranges' in msg else 'translations'
+            if 'analog_ranges' in msg and 'translations' in msg:
+                raise ValueError('Choose one translation table type')
+            values = validate_rule('sensor.preview', {field: msg.get(field, {})})[field]
+            if field == 'translations' and '' in values:
+                raise ValueError('Enter a Home Assistant state for each mapping')
+            async with panel.lock:
+                table_id = msg.get('table_id')
+                if table_id is not None and table_id not in panel.tables:
+                    raise ValueError('Unknown translation table')
+                if table_id is not None and msg.get('previous') != panel.tables[table_id]:
+                    raise ValueError('This table changed elsewhere. Refresh before editing it again.')
+                if table_id is not None and field not in panel.tables[table_id]:
+                    raise ValueError('An existing table must keep its type')
+                if any(key != table_id and table['name'].casefold() == name.casefold()
+                       for key, table in panel.tables.items()):
+                    raise ValueError('A translation table already has that name')
+                table_id = table_id or uuid4().hex
+                tables = {**panel.tables, table_id: {'name': name, field: values}}
+                await panel.table_store.async_save(tables)
+                panel.tables = tables
+            if msg.get('return_id'):
+                connection.send_result(msg['id'], {'table_id': table_id, 'tables': tables})
+                return
+        except ValueError as exc:
+            connection.send_error(msg['id'], 'invalid_table', str(exc))
+            return
+    connection.send_result(msg['id'], panel.tables)
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): 'entity2udp/preview',
+    vol.Required('entity_id'): str,
+    vol.Required('rule'): dict,
+    vol.Required('states'): vol.All([str], vol.Length(max=100)),
+})
+@websocket_api.async_response
+async def ws_preview(hass, connection, msg):
+    if not _admin(connection, msg):
+        return
+    try:
+        entity_id = msg['entity_id']
+        rule = validate_rule(entity_id, msg['rule'])
+        rule = resolve_translations(rule, hass.data[PANEL_SETTINGS].tables)
+        outputs = [encode_value(state, rule, '-9999', entity_id=entity_id)
+                   for state in msg['states']]
+        connection.send_result(msg['id'], outputs)
+    except (ValueError, TypeError, OverflowError) as exc:
+        connection.send_error(msg['id'], 'invalid_config', str(exc))
 
 
 def _validated_rules(rules):
@@ -163,6 +282,14 @@ async def ws_save(hass, connection, msg):
         entry = _entry(hass, msg['entry_id'])
         settings = _settings(msg['settings'])
         rules = _validated_rules(msg['entities'])
+        panel = hass.data[PANEL_SETTINGS]
+        validate_table_links(panel, rules, entry.options.get(CONF_ENTITIES, {}))
+        tables = panel.tables
+        for rule in rules.values():
+            effective = resolve_translations(rule, tables)
+            for field in ('translations', 'analog_ranges'):
+                if field in effective:
+                    rule[field] = effective[field]
         # A single update avoids multiple reloads and keeps all rules consistent.
         hass.config_entries.async_update_entry(
             entry, title=settings['name'], data={'host': settings['host'], 'port': settings['port']},
@@ -232,6 +359,7 @@ async def ws_import(hass, connection, msg):
         else:
             incoming = document.get('entities')
         incoming = _validated_rules(incoming)
+        validate_table_links(hass.data[PANEL_SETTINGS], incoming, entry.options.get(CONF_ENTITIES, {}))
         merged = dict(entry.options.get(CONF_ENTITIES, {})) if msg['mode'] == 'merge' else {}
         merged.update(incoming)
         merged = _validated_rules(merged)
@@ -255,7 +383,8 @@ async def async_setup_management(hass: HomeAssistant):
     hass.data[PANEL_SETTINGS] = panel
     for command in (
         ws_list, ws_save, ws_sync, ws_import, ws_create, ws_delete,
-        ws_set_rule_enabled, ws_panel_settings, ws_activity,
+        ws_set_rule_enabled, ws_panel_settings, ws_activity, ws_translation_tables,
+        ws_delete_translation_table, ws_preview,
     ):
         websocket_api.async_register_command(hass, command)
 

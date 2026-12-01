@@ -8,10 +8,10 @@ from homeassistant import config_entries
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 
-from .codec import default_key, validate_rule
+from .codec import default_key, resolve_translations, validate_rule
 from .const import (CONF_ENTITIES, CONF_INVALID_VALUE, CONF_MIN_INTERVAL, CONF_PERIODIC_RESEND,
                     CONF_STARTUP_RESYNC, DEFAULT_INVALID_VALUE, DEFAULT_PORT, DOMAIN)
-from .management import PANEL_SETTINGS
+from .management import PANEL_SETTINGS, validate_table_links
 
 
 def destination_schema(data):
@@ -241,7 +241,7 @@ class Entity2UDPOptionsFlow(config_entries.OptionsFlow):
                 self._rules[self._selected] = rule
                 return self._save()
         return self.async_show_form(step_id="edit_details", data_schema=entity_schema(
-            self._selected, self._rules[self._selected], user_input), errors=errors)
+            self._selected, self._resolved_rule(self._rules[self._selected]), user_input), errors=errors)
 
     async def async_step_remove_entity(self, user_input=None):
         if not self._rules:
@@ -262,7 +262,8 @@ class Entity2UDPOptionsFlow(config_entries.OptionsFlow):
                 "name": self._entry.title,
                 "host": self._entry.data["host"],
                 "port": self._entry.data["port"],
-                "entities": self._entry.options.get(CONF_ENTITIES, {}),
+                "entities": {entity_id: self._resolved_rule(rule)
+                             for entity_id, rule in self._entry.options.get(CONF_ENTITIES, {}).items()},
             }],
         }
         return self.async_show_form(
@@ -286,6 +287,7 @@ class Entity2UDPOptionsFlow(config_entries.OptionsFlow):
                 if document.get("schema_version") != 1 or not isinstance(document.get("entities"), dict):
                     raise ValueError("invalid_import")
                 incoming = {eid: validate_rule(eid, rule) for eid, rule in document["entities"].items()}
+                validate_table_links(self.hass.data[PANEL_SETTINGS], incoming, self._rules)
                 merged = dict(self._rules) if user_input["mode"] == "merge" else {}
                 merged.update(incoming)
                 keys = [rule["key"] for rule in merged.values()]
@@ -313,9 +315,21 @@ class Entity2UDPOptionsFlow(config_entries.OptionsFlow):
         existing = self._rules.get(entity_id, {})
         if "enabled" in existing:
             rule["enabled"] = existing["enabled"]
+        if "label" in existing:
+            rule["label"] = existing["label"]
+        for key in ("delivery", "analog_ranges", "analog_table"):
+            if key in existing:
+                rule[key] = existing[key]
+        if ("translation_table" in existing
+                and translations == self._resolved_rule(existing).get("translations", {})):
+            rule["translation_table"] = existing["translation_table"]
+            rule["translations"] = existing.get("translations", {})
         if rule.get("min_interval_seconds") == -1:
             rule.pop("min_interval_seconds")
         return validate_rule(entity_id, rule)
+
+    def _resolved_rule(self, rule):
+        return resolve_translations(rule, self.hass.data[PANEL_SETTINGS].tables)
 
     def _check_key(self, entity_id, rule):
         if any(other != entity_id and data.get("key", default_key(other)) == rule["key"]

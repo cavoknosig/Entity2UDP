@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from .const import DOMAIN
 
 _KEY = f"{DOMAIN}.activity"
-LIMIT = 200
+LIMIT = 500
 
 
 def record_activity(hass, entry, kind: str, message: str) -> None:

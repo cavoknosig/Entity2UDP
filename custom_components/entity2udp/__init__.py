@@ -11,11 +11,13 @@ from homeassistant.config_entries import OperationNotAllowed, UnknownEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
 from .activity import record_activity
+from .codec import resolve_translations
 from .const import CONF_ENTITIES, CONF_STARTUP_RESYNC, DOMAIN, EXPORT_FILENAME, STARTUP_DELAY_SECONDS
 from .exporter import UdpExporter
-from .management import async_setup_management
+from .management import PANEL_SETTINGS, async_setup_management
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["button"]
@@ -44,7 +46,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             if destination is not None and entry_id != destination:
                 continue
             rules = exporter.entry.options.get(CONF_ENTITIES, {})
-            selected = {eid: rule for eid, rule in rules.items() if not entities or eid in entities}
+            tables = hass.data[PANEL_SETTINGS].tables
+            selected = {eid: resolve_translations(rule, tables)
+                        for eid, rule in rules.items() if not entities or eid in entities}
             exports.append({"name": exporter.entry.title, "host": exporter.entry.data["host"],
                             "port": exporter.entry.data["port"], "entities": selected})
         if destination is not None and not exports:
@@ -58,13 +62,40 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
     hass.services.async_register(DOMAIN, "sync_all", sync_service,
         schema=vol.Schema({vol.Optional("destination"): cv.string}))
-    hass.services.async_register(DOMAIN, "export_config", export_service,
+    async_register_admin_service(hass, DOMAIN, "export_config", export_service,
         schema=vol.Schema({vol.Optional("destination"): cv.string,
                            vol.Optional("entities"): vol.All(cv.ensure_list, [cv.entity_id])}))
     return True
 
 
+@callback
+def _initialize_rule_labels(hass, entry):
+    rules = entry.options.get(CONF_ENTITIES, {})
+    if all("label" in rule for rule in rules.values()):
+        return
+    updated = {}
+    for entity_id, rule in rules.items():
+        if "label" not in rule:
+            state = hass.states.get(entity_id)
+            name = state.attributes.get("friendly_name") if state else None
+            rule = {**rule, "label": name if isinstance(name, str) and name else entity_id}
+        updated[entity_id] = rule
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_ENTITIES: updated}
+    )
+
+
 async def async_setup_entry(hass, entry):
+    if hass.is_running:
+        _initialize_rule_labels(hass, entry)
+    elif any("label" not in rule for rule in entry.options.get(CONF_ENTITIES, {}).values()):
+        @callback
+        def initialize_labels_on_start(_event):
+            _initialize_rule_labels(hass, entry)
+
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, initialize_labels_on_start)
+        )
     exporter = UdpExporter(hass, entry)
     await exporter.async_start()
     hass.data[DOMAIN][entry.entry_id] = exporter
@@ -75,7 +106,7 @@ async def async_setup_entry(hass, entry):
         async def delayed_sync():
             await asyncio.sleep(STARTUP_DELAY_SECONDS)
             if hass.data.get(DOMAIN, {}).get(entry.entry_id) is exporter:
-                await exporter.async_sync_all(source="Startup")
+                await exporter.async_startup_sync()
 
         @callback
         def schedule_sync(_event=None) -> None:
