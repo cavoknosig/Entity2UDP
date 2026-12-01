@@ -6,11 +6,17 @@ This guide shows the Entity2UDP 1.2 management panel. The screenshots are from a
 
 Open **Entity2UDP** as a Home Assistant administrator. In **Destinations**, choose **Add UDP destination** and enter the receiver's hostname or IP address and its UDP listening port. Set a fallback value and decide whether to enable startup sync. Use **Save changes** to apply the settings, then **Manage configured entities** to add rules for that destination.
 
+![Destination settings with the receiver IP obscured](images/entity2udp-destinations.png)
+
 ## Configure an entity
 
 In **Configured entities**, choose a destination and select **Add entity rule**. Pick a Home Assistant entity and give it a UDP key that matches the receiver configuration. A custom name helps with sorting and search, while the entity ID remains visible. Use the forwarding switch to pause a saved rule. Search by name, entity ID or UDP key, or narrow the list by destination, status or a prefix such as `garage_`.
 
+![Configured entities with rule filters and forwarding controls](images/entity2udp-configured-entities.png)
+
 In the rule editor, choose the output type, scale, decimal places and fallback value. **History** shows recorded raw states over one hour, 24 hours or one week. Click a value to add it to the translation configuration. Use **Preview outputs** in the UDP output sandbox to see the encoded payload without sending it. Select **Apply rule**, then **Save changes**.
+
+![Rule editor with current state, history, and UDP sandbox](images/entity2udp-rule-editor.png)
 
 ## Choose when values are sent
 
@@ -45,5 +51,7 @@ Use **Settings** to show or hide the sidebar shortcut. The panel remains availab
 ![Sidebar shortcut and Home Assistant system options](images/entity2udp-settings.png)
 
 When a value does not arrive, use **Activity → Refresh**, filter to **Outgoing UDP**, and search for the UDP key. Match the timestamp, destination, send reason and `key=value` against what the receiver saw. Activity keeps the most recent 500 events in memory. An outgoing entry means the local network stack accepted the datagram. Check the receiver to confirm it arrived.
+
+![Activity showing startup sends and outgoing UDP payloads](images/entity2udp-activity.png)
 
 For installation, backup and REST resend examples, see the [Entity2UDP README](../README.md).
